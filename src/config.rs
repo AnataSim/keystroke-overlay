@@ -157,6 +157,10 @@ impl Default for CustomKey {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Pengaturan Visual Scroll Wheel Connect (VSWC).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -165,6 +169,10 @@ pub struct WheelConfig {
     pub sensitivity: f32,
     /// Jeda/cooldown setelah 1 langkah scroll (0..=5000 ms). 0 = tanpa delay.
     pub delay_ms: u32,
+    /// Jika `true`, jeda singkat antar gestur scroll (`scrollll ... scrollll`) atau balik arah
+    /// otomatis me-reset delay agar langsung pindah; guliran terus-menerus tetap kena delay.
+    #[serde(default = "default_true")]
+    pub smart_delay_reset: bool,
     /// Jika `true`, membalik arah maju/mundur scroll wheel.
     pub invert: bool,
 }
@@ -174,6 +182,7 @@ impl Default for WheelConfig {
         Self {
             sensitivity: DEFAULT_SCROLL_SENS,
             delay_ms: 0,
+            smart_delay_reset: true,
             invert: false,
         }
     }

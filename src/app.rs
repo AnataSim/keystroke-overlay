@@ -127,6 +127,7 @@ const CMD_WHEEL_UNSET_TARGET: u32 = 1425;
 const CMD_WHEEL_CLEAR_ALL: u32 = 1426;
 const CMD_WHEEL_RESET_POS: u32 = 1427;
 const CMD_WHEEL_INVERT: u32 = 1428;
+const CMD_WHEEL_SMART_RESET: u32 = 1429;
 const CMD_WHEEL_SENS_BASE: u32 = 1430;
 const CMD_WHEEL_DELAY_BASE: u32 = 1450;
 
@@ -997,6 +998,7 @@ impl AppState {
                         self.cfg.wheel.sensitivity,
                         self.cfg.wheel.invert,
                         self.cfg.wheel.delay_ms,
+                        self.cfg.wheel.smart_delay_reset,
                         now_ms(),
                     );
                 }
@@ -1316,7 +1318,14 @@ impl AppState {
 
     fn build_wheel_delay_submenu(&self) -> MenuEntry {
         let cur = self.cfg.wheel.delay_ms;
-        let mut items = Vec::with_capacity(WHEEL_DELAY_PRESETS.len() + 2);
+        let mut items = Vec::with_capacity(WHEEL_DELAY_PRESETS.len() + 4);
+        items.push(MenuEntry::item_ex(
+            CMD_WHEEL_SMART_RESET,
+            "Auto-reset delay (deteksi scroll baru)",
+            true,
+            self.cfg.wheel.smart_delay_reset,
+        ));
+        items.push(MenuEntry::Separator);
         for (i, &(ms, label)) in WHEEL_DELAY_PRESETS.iter().enumerate() {
             if i == 1 || i == 9 {
                 items.push(MenuEntry::Separator);
@@ -2200,6 +2209,10 @@ impl AppState {
             }
             CMD_WHEEL_INVERT => {
                 self.cfg.wheel.invert = !self.cfg.wheel.invert;
+                None
+            }
+            CMD_WHEEL_SMART_RESET => {
+                self.cfg.wheel.smart_delay_reset = !self.cfg.wheel.smart_delay_reset;
                 None
             }
             c if (CMD_WHEEL_SENS_BASE..CMD_WHEEL_SENS_BASE + WHEEL_SENS_PRESETS.len() as u32)
