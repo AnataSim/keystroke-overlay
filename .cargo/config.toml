@@ -1,0 +1,8 @@
+# Selalu build untuk Windows 64-bit MSVC dengan CRT statis (tanpa vcruntime140.dll).
+# Karena target ditulis eksplisit, flag crt-static hanya berlaku untuk aplikasi,
+# bukan untuk build script / proc-macro yang berjalan di host.
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
