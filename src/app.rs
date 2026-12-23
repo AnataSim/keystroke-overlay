@@ -128,6 +128,7 @@ const CMD_WHEEL_CLEAR_ALL: u32 = 1426;
 const CMD_WHEEL_RESET_POS: u32 = 1427;
 const CMD_WHEEL_INVERT: u32 = 1428;
 const CMD_WHEEL_SENS_BASE: u32 = 1430;
+const CMD_WHEEL_DELAY_BASE: u32 = 1450;
 
 const WHEEL_SENS_PRESETS: [(f32, &str); 10] = [
     (0.2, "0.2x (5 notch/langkah)"),
@@ -140,6 +141,25 @@ const WHEEL_SENS_PRESETS: [(f32, &str); 10] = [
     (2.0, "2.0x (2 langkah/notch)"),
     (3.0, "3.0x"),
     (4.0, "4.0x"),
+];
+
+/// Preset Delay Scroll: Off, milidetik (maks 500 ms), dan detik (maks 5 s).
+const WHEEL_DELAY_PRESETS: [(u32, &str); 15] = [
+    (0, "Off (0 ms)"),
+    (50, "50 ms"),
+    (100, "100 ms"),
+    (150, "150 ms"),
+    (200, "200 ms"),
+    (250, "250 ms"),
+    (300, "300 ms"),
+    (400, "400 ms"),
+    (500, "500 ms"),
+    (1000, "1 s"),
+    (1500, "1.5 s"),
+    (2000, "2 s"),
+    (3000, "3 s"),
+    (4000, "4 s"),
+    (5000, "5 s"),
 ];
 
 const SIZE_PRESETS: [f32; 5] = [40.0, 56.0, 72.0, 96.0, 128.0];
@@ -976,6 +996,8 @@ impl AppState {
                         &slots,
                         self.cfg.wheel.sensitivity,
                         self.cfg.wheel.invert,
+                        self.cfg.wheel.delay_ms,
+                        now_ms(),
                     );
                 }
 
@@ -1292,6 +1314,36 @@ impl AppState {
         }
     }
 
+    fn build_wheel_delay_submenu(&self) -> MenuEntry {
+        let cur = self.cfg.wheel.delay_ms;
+        let mut items = Vec::with_capacity(WHEEL_DELAY_PRESETS.len() + 2);
+        for (i, &(ms, label)) in WHEEL_DELAY_PRESETS.iter().enumerate() {
+            if i == 1 || i == 9 {
+                items.push(MenuEntry::Separator);
+            }
+            items.push(MenuEntry::item_ex(
+                CMD_WHEEL_DELAY_BASE + i as u32,
+                label,
+                true,
+                cur == ms,
+            ));
+        }
+        let cur_label = if cur == 0 {
+            "Off".to_string()
+        } else if cur < 1000 {
+            format!("{cur} ms")
+        } else if cur % 1000 == 0 {
+            format!("{} s", cur / 1000)
+        } else {
+            format!("{:.1} s", cur as f32 / 1000.0)
+        };
+        MenuEntry::Submenu {
+            text: format!("Delay Scroll ({cur_label})"),
+            enabled: true,
+            items,
+        }
+    }
+
     fn build_edit_menu(&self, target: ItemRef, hit_key: Option<KeyId>) -> Vec<MenuEntry> {
         let mut entries = Vec::new();
         entries.push(MenuEntry::item(CMD_ADD_KEY, "Tambah tombol keyboard..."));
@@ -1398,6 +1450,7 @@ impl AppState {
             }
             witems.push(MenuEntry::Separator);
             witems.push(self.build_wheel_sens_submenu());
+            witems.push(self.build_wheel_delay_submenu());
             witems.push(MenuEntry::item_ex(
                 CMD_WHEEL_INVERT,
                 "Balik arah scroll",
@@ -1427,6 +1480,7 @@ impl AppState {
                 enabled: true,
                 items: vec![
                     self.build_wheel_sens_submenu(),
+                    self.build_wheel_delay_submenu(),
                     MenuEntry::item_ex(
                         CMD_WHEEL_INVERT,
                         "Balik arah scroll",
@@ -2153,6 +2207,13 @@ impl AppState {
             {
                 let (sens, _) = WHEEL_SENS_PRESETS[(c - CMD_WHEEL_SENS_BASE) as usize];
                 self.cfg.set_wheel_sensitivity(sens);
+                None
+            }
+            c if (CMD_WHEEL_DELAY_BASE..CMD_WHEEL_DELAY_BASE + WHEEL_DELAY_PRESETS.len() as u32)
+                .contains(&c) =>
+            {
+                let (ms, _) = WHEEL_DELAY_PRESETS[(c - CMD_WHEEL_DELAY_BASE) as usize];
+                self.cfg.set_wheel_delay_ms(ms);
                 None
             }
             CMD_RESET_POS => {

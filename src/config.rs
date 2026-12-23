@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::keys::KeyId;
 use crate::security::{self, CryptoSuite, EncryptedEnvelope, CONFIG_AAD, PROFILES_AAD};
 use crate::wheel::{
-    DEFAULT_SCROLL_SENS, MAX_SCROLL_SENS, MAX_WHEEL_SLOT, MIN_SCROLL_SENS, MIN_WHEEL_SLOT,
+    DEFAULT_SCROLL_SENS, MAX_SCROLL_DELAY_MS, MAX_SCROLL_SENS, MAX_WHEEL_SLOT, MIN_SCROLL_SENS,
+    MIN_WHEEL_SLOT,
 };
 
 pub const CONFIG_VERSION: u32 = 1;
@@ -162,6 +163,8 @@ impl Default for CustomKey {
 pub struct WheelConfig {
     /// Sensitivitas scroll (0.1..=5.0). 1.0 = 1 notch per langkah Connect.
     pub sensitivity: f32,
+    /// Jeda/cooldown setelah 1 langkah scroll (0..=5000 ms). 0 = tanpa delay.
+    pub delay_ms: u32,
     /// Jika `true`, membalik arah maju/mundur scroll wheel.
     pub invert: bool,
 }
@@ -170,6 +173,7 @@ impl Default for WheelConfig {
     fn default() -> Self {
         Self {
             sensitivity: DEFAULT_SCROLL_SENS,
+            delay_ms: 0,
             invert: false,
         }
     }
@@ -350,6 +354,7 @@ impl Config {
             MAX_SCROLL_SENS,
             DEFAULT_SCROLL_SENS,
         );
+        self.wheel.delay_ms = self.wheel.delay_ms.min(MAX_SCROLL_DELAY_MS);
     }
 
     pub fn contains_key(&self, key: KeyId) -> bool {
@@ -644,6 +649,10 @@ impl Config {
     pub fn set_wheel_sensitivity(&mut self, sens: f32) {
         self.wheel.sensitivity =
             clamp_f(sens, MIN_SCROLL_SENS, MAX_SCROLL_SENS, DEFAULT_SCROLL_SENS);
+    }
+
+    pub fn set_wheel_delay_ms(&mut self, delay_ms: u32) {
+        self.wheel.delay_ms = delay_ms.min(MAX_SCROLL_DELAY_MS);
     }
 
     pub fn item_height(&self, item: ItemRef) -> f32 {

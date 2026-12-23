@@ -3,7 +3,8 @@
 //! Menghubungkan tombol-tombol ke urutan Connect 1..=9 yang berputar tanpa batas:
 //! - Scroll wheel BAWAH (delta negatif di Win32): MAJU  (1 -> 2 -> 3 -> ... -> N -> 1)
 //! - Scroll wheel ATAS  (delta positif di Win32): MUNDUR (1 -> N -> ... -> 2 -> 1 -> N)
-//! - Mendukung `sensitivity` agar kecepatan scroll bisa disinkronkan secara manual dengan game.
+//! - Mendukung `sensitivity` dan `delay_ms` (0..=5000 ms) agar scroll cepat bertubi-tubi
+//!   tetap dihitung 1 langkah lalu menunggu cooldown sesuai delay di game.
 
 pub const WHEEL_DELTA_PER_NOTCH: f32 = 120.0;
 pub const MIN_WHEEL_SLOT: u8 = 1;
@@ -11,11 +12,13 @@ pub const MAX_WHEEL_SLOT: u8 = 9;
 pub const MIN_SCROLL_SENS: f32 = 0.1;
 pub const MAX_SCROLL_SENS: f32 = 5.0;
 pub const DEFAULT_SCROLL_SENS: f32 = 1.0;
+pub const MAX_SCROLL_DELAY_MS: u32 = 5_000;
 
 #[derive(Debug, Default)]
 pub struct WheelConnectState {
     active_slot: Option<u8>,
     accum: f32,
+    last_step_ms: Option<u64>,
 }
 
 impl WheelConnectState {
@@ -29,6 +32,7 @@ impl WheelConnectState {
 
     pub fn reset(&mut self, sorted_slots: &[u8]) {
         self.accum = 0.0;
+        self.last_step_ms = None;
         self.active_slot = sorted_slots.first().copied();
     }
 
@@ -37,11 +41,13 @@ impl WheelConnectState {
         if sorted_slots.is_empty() {
             self.active_slot = None;
             self.accum = 0.0;
+            self.last_step_ms = None;
             return;
         }
         if self.active_slot.map_or(true, |s| !sorted_slots.contains(&s)) {
             self.active_slot = Some(sorted_slots[0]);
             self.accum = 0.0;
+            self.last_step_ms = None;
         }
     }
 
@@ -51,6 +57,7 @@ impl WheelConnectState {
             return false;
         }
         self.accum = 0.0;
+        self.last_step_ms = None;
         if self.active_slot != Some(slot) {
             self.active_slot = Some(slot);
             true
@@ -60,6 +67,7 @@ impl WheelConnectState {
     }
 
     /// Memproses delta scroll mentah dari Raw Input (`+120` = atas, `-120` = bawah).
+    /// Jika `delay_ms > 0`, flick scroll cepat dihitung 1 langkah lalu masuk cooldown `delay_ms`.
     /// Mengembalikan `true` bila slot aktif berpindah.
     pub fn apply_scroll(
         &mut self,
@@ -67,6 +75,8 @@ impl WheelConnectState {
         sorted_slots: &[u8],
         sensitivity: f32,
         invert: bool,
+        delay_ms: u32,
+        now_ms: u64,
     ) -> bool {
         if raw_delta == 0 || sorted_slots.is_empty() {
             return false;
@@ -74,6 +84,17 @@ impl WheelConnectState {
         self.ensure_valid(sorted_slots);
         if sorted_slots.len() == 1 {
             return false;
+        }
+
+        let delay = u64::from(delay_ms.min(MAX_SCROLL_DELAY_MS));
+        if delay > 0 {
+            if let Some(prev) = self.last_step_ms {
+                if now_ms.saturating_sub(prev) < delay {
+                    // Masih dalam masa delay: abaikan scroll lanjutan dan buang sisa akumulasi.
+                    self.accum = 0.0;
+                    return false;
+                }
+            }
         }
 
         let sens = if sensitivity.is_finite() {
@@ -92,11 +113,20 @@ impl WheelConnectState {
         }
         self.accum = (self.accum + step_delta).clamp(-1000.0, 1000.0);
 
-        let steps = self.accum.trunc() as i32;
-        if steps == 0 {
+        let raw_steps = self.accum.trunc() as i32;
+        if raw_steps == 0 {
             return false;
         }
-        self.accum -= steps as f32;
+
+        let steps = if delay > 0 {
+            // Saat delay aktif, scroll banyak sekaligus tetap dihitung tepat 1 langkah + mulai cooldown.
+            self.accum = 0.0;
+            self.last_step_ms = Some(now_ms);
+            raw_steps.signum()
+        } else {
+            self.accum -= raw_steps as f32;
+            raw_steps
+        };
 
         let cur_idx = self
             .active_slot
@@ -117,26 +147,25 @@ mod tests {
 
     #[test]
     fn three_slot_cycle_matches_user_example() {
-        // Connect 1 = "0", Connect 2 = "9", Connect 3 = "8".
         let slots = [1, 2, 3];
         let mut st = WheelConnectState::new();
         st.ensure_valid(&slots);
-        assert_eq!(st.active_slot(), Some(1)); // awal: 0 (Connect 1)
+        assert_eq!(st.active_slot(), Some(1));
 
         // Scroll atas (+120) -> mundur ke Connect 3 ("8") lalu Connect 2 ("9") lalu Connect 1 ("0").
-        assert!(st.apply_scroll(120, &slots, 1.0, false));
+        assert!(st.apply_scroll(120, &slots, 1.0, false, 0, 100));
         assert_eq!(st.active_slot(), Some(3));
-        assert!(st.apply_scroll(120, &slots, 1.0, false));
+        assert!(st.apply_scroll(120, &slots, 1.0, false, 0, 110));
         assert_eq!(st.active_slot(), Some(2));
-        assert!(st.apply_scroll(120, &slots, 1.0, false));
+        assert!(st.apply_scroll(120, &slots, 1.0, false, 0, 120));
         assert_eq!(st.active_slot(), Some(1));
 
         // Scroll bawah (-120) -> maju ke Connect 2 ("9") lalu Connect 3 ("8") lalu Connect 1 ("0").
-        assert!(st.apply_scroll(-120, &slots, 1.0, false));
+        assert!(st.apply_scroll(-120, &slots, 1.0, false, 0, 130));
         assert_eq!(st.active_slot(), Some(2));
-        assert!(st.apply_scroll(-120, &slots, 1.0, false));
+        assert!(st.apply_scroll(-120, &slots, 1.0, false, 0, 140));
         assert_eq!(st.active_slot(), Some(3));
-        assert!(st.apply_scroll(-120, &slots, 1.0, false));
+        assert!(st.apply_scroll(-120, &slots, 1.0, false, 0, 150));
         assert_eq!(st.active_slot(), Some(1));
     }
 
@@ -146,19 +175,17 @@ mod tests {
         let mut st = WheelConnectState::new();
         st.ensure_valid(&slots);
 
-        // Scroll bawah: 1 -> 2 -> ... -> 9 -> 1 -> 2
         let mut seq_down = vec![st.active_slot().unwrap()];
-        for _ in 0..10 {
-            st.apply_scroll(-120, &slots, 1.0, false);
+        for i in 0..10 {
+            st.apply_scroll(-120, &slots, 1.0, false, 0, i * 10);
             seq_down.push(st.active_slot().unwrap());
         }
         assert_eq!(seq_down, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2]);
 
-        // Reset ke 1, scroll atas: 1 -> 9 -> 8 -> ... -> 2 -> 1 -> 9 -> 8
         st.reset(&slots);
         let mut seq_up = vec![st.active_slot().unwrap()];
-        for _ in 0..11 {
-            st.apply_scroll(120, &slots, 1.0, false);
+        for i in 0..11 {
+            st.apply_scroll(120, &slots, 1.0, false, 0, i * 10);
             seq_up.push(st.active_slot().unwrap());
         }
         assert_eq!(seq_up, vec![1, 9, 8, 7, 6, 5, 4, 3, 2, 1, 9, 8]);
@@ -170,21 +197,45 @@ mod tests {
         let mut st = WheelConnectState::new();
         st.ensure_valid(&slots);
 
-        // Sens 0.5x: butuh 2 notch untuk 1 langkah.
-        assert!(!st.apply_scroll(-120, &slots, 0.5, false));
+        assert!(!st.apply_scroll(-120, &slots, 0.5, false, 0, 10));
         assert_eq!(st.active_slot(), Some(1));
-        assert!(st.apply_scroll(-120, &slots, 0.5, false));
+        assert!(st.apply_scroll(-120, &slots, 0.5, false, 0, 20));
         assert_eq!(st.active_slot(), Some(2));
 
-        // 1 notch bawah (accum = 0.5) lalu balik arah ke atas -> accum lama dibuang.
-        assert!(!st.apply_scroll(-120, &slots, 0.5, false));
-        assert!(!st.apply_scroll(120, &slots, 0.5, false));
-        assert!(st.apply_scroll(120, &slots, 0.5, false));
+        assert!(!st.apply_scroll(-120, &slots, 0.5, false, 0, 30));
+        assert!(!st.apply_scroll(120, &slots, 0.5, false, 0, 40));
+        assert!(st.apply_scroll(120, &slots, 0.5, false, 0, 50));
         assert_eq!(st.active_slot(), Some(1));
 
-        // Sens 2.0x: 1 notch melompat 2 langkah.
-        assert!(st.apply_scroll(-120, &slots, 2.0, false));
+        assert!(st.apply_scroll(-120, &slots, 2.0, false, 0, 60));
         assert_eq!(st.active_slot(), Some(3));
+    }
+
+    #[test]
+    fn scroll_delay_collapses_fast_flick_into_single_step() {
+        let slots = [1, 2, 3];
+        let mut st = WheelConnectState::new();
+        st.ensure_valid(&slots);
+
+        // Flick scroll atas 20x dalam 200ms dengan delay 300ms -> tetap hanya 1 langkah (1 -> 3).
+        assert!(st.apply_scroll(600, &slots, 1.0, false, 300, 1_000));
+        assert_eq!(st.active_slot(), Some(3));
+        for i in 1..20 {
+            assert!(
+                !st.apply_scroll(120, &slots, 1.0, false, 300, 1_000 + i * 10),
+                "scroll selama masa delay 300ms harus diabaikan"
+            );
+        }
+        assert_eq!(st.active_slot(), Some(3));
+
+        // Setelah >= 300ms (t = 1300), scroll berikutnya langsung dihitung 1 langkah lagi (3 -> 2).
+        assert!(st.apply_scroll(120, &slots, 1.0, false, 300, 1_300));
+        assert_eq!(st.active_slot(), Some(2));
+
+        // Uji batas maksimal 5 detik (5000ms).
+        assert!(!st.apply_scroll(120, &slots, 1.0, false, 99_999, 6_299));
+        assert!(st.apply_scroll(120, &slots, 1.0, false, 99_999, 6_300));
+        assert_eq!(st.active_slot(), Some(1));
     }
 
     #[test]
@@ -197,9 +248,8 @@ mod tests {
         assert!(!st.sync_to_slot(3, &slots));
         assert!(!st.sync_to_slot(9, &slots));
 
-        // Extreme deltas must not panic.
-        st.apply_scroll(i16::MAX, &slots, f32::NAN, false);
-        st.apply_scroll(i16::MIN, &slots, 5.0, true);
+        st.apply_scroll(i16::MAX, &slots, f32::NAN, false, 500, 100);
+        st.apply_scroll(i16::MIN, &slots, 5.0, true, 500, 700);
         assert!(slots.contains(&st.active_slot().unwrap()));
     }
 }
