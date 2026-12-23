@@ -4,7 +4,7 @@
 |---|---|
 | **Platform** | Windows 10 / 11 (64-bit `x86_64-pc-windows-msvc`) |
 | **Language / Runtime** | Native Rust (Static CRT, Zero External DLLs, No Electron/WebView) |
-| **Version** | `1.1.0` |
+| **Version** | `1.2.0` |
 | **License** | [MIT](LICENSE) |
 | **Network Access** | None (100% offline — zero network DLL imports) |
 | **Download** | [`keystroke-overlay.exe`](keystroke-overlay.exe) (repository root) |
@@ -31,6 +31,8 @@ A lightweight, transparent, click-through keyboard and mouse HUD overlay for Win
 - **Borderless Click-Through HUD**: Transparent layered window (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`), hidden from Taskbar and `Alt+Tab`, never steals focus.
 - **WASD Group**: Fixed inverted-triangle layout moved and scaled together; cannot be split or deleted.
 - **Custom Keyboard & Mouse Buttons**: Add any physical keyboard key (`Space`, `LShift`, `RShift`, `1`, `Num1`, `R`, arrows, etc.) plus **Left Mouse (`LMB`)**, **Right Mouse (`RMB`)**, `MMB`, `MB4`, and `MB5`. Each button supports custom position, width/height, opacity, and normal/pressed PNG images with automatic fallback to a labeled keycap if an image is missing or damaged.
+- **Multi-Config Profiles (`Config 1`, `Config 2`, ...)**: Switch game layouts instantly from the Edit Mode menu or System Tray (`Config` submenu). Every profile is stored locally in `%AppData%\KeystrokeOverlay\` with AES-256-GCM + HMAC-SHA256 encryption. Newly created profiles start cleanly with **WASD only**, and you can duplicate or delete profiles anytime.
+- **Visual Scroll Wheel Connect (VSWC)**: Right-click any custom key in Edit Mode → **`Set Visual Wheel`** → assign **`Connect 1`** through **`Connect 9`** (displayed with `W1`–`W9` badges while editing). Scrolling **down** steps forward infinitely (`1 → 2 → 3 … → N → 1`), scrolling **up** steps backward infinitely (`1 → N → … → 2 → 1`), pressing a connected key directly auto-syncs the active slot, and **`Sens Scroll`** (`0.2x`–`4.0x`) + **Invert direction** let you manually match any game's weapon-scroll speed.
 - **1:1 Mouse Movement Sensor & Cursor Trail**: Draggable, resizable 1:1 square sensor pad that reads raw relative hardware deltas (works in FPS games even when the OS cursor is locked to center). Displays a glowing circular sensor dot and smooth fading cursor trail with adjustable sensitivity (`0.1x`–`4.0x`). Automatically suspends its render timer when idle.
 - **Smart Position & Smart Resize**:
   - While dragging in Edit Mode, items snap to other items' edges/centers (**cyan guides**) and automatically match spacing/gaps between neighboring keys (**green guides**). Hold **`Alt`** to move freely without snapping.

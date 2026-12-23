@@ -30,6 +30,7 @@ const RI_MOUSE_BUTTON_4_DOWN: u16 = 0x0040;
 const RI_MOUSE_BUTTON_4_UP: u16 = 0x0080;
 const RI_MOUSE_BUTTON_5_DOWN: u16 = 0x0100;
 const RI_MOUSE_BUTTON_5_UP: u16 = 0x0200;
+const RI_MOUSE_WHEEL: u16 = 0x0400;
 const MOUSE_MOVE_ABSOLUTE: u16 = 0x0001;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +52,8 @@ pub enum RawEvent {
         buttons: MouseButtonsBatch,
         dx: i32,
         dy: i32,
+        /// Signed vertical scroll wheel delta (+120 = 1 notch up, -120 = 1 notch down).
+        wheel: i16,
         absolute: bool,
     },
 }
@@ -169,17 +172,32 @@ fn extract_event(raw: &RAWINPUT) -> Option<RawEvent> {
         // SAFETY: `dwType == RIM_TYPEMOUSE` menjamin union `data.mouse` aktif.
         let m = unsafe { raw.data.mouse };
         // SAFETY: mengakses sub-struct Anonymous (usButtonFlags/usButtonData) yang selalu valid di RAWMOUSE.
-        let btn_flags = unsafe { m.Anonymous.Anonymous.usButtonFlags };
+        let (btn_flags, btn_data) = unsafe {
+            (
+                m.Anonymous.Anonymous.usButtonFlags,
+                m.Anonymous.Anonymous.usButtonData,
+            )
+        };
         let buttons = decode_mouse_buttons(btn_flags);
+        let wheel = decode_wheel_delta(btn_flags, btn_data);
         let absolute = (m.usFlags.0 & MOUSE_MOVE_ABSOLUTE) != 0;
         return Some(RawEvent::Mouse {
             buttons,
             dx: m.lLastX,
             dy: m.lLastY,
+            wheel,
             absolute,
         });
     }
     None
+}
+
+pub fn decode_wheel_delta(flags: u16, button_data: u16) -> i16 {
+    if flags & RI_MOUSE_WHEEL != 0 {
+        button_data as i16
+    } else {
+        0
+    }
 }
 
 pub fn decode_mouse_buttons(flags: u16) -> MouseButtonsBatch {
@@ -245,5 +263,8 @@ mod tests {
     #[test]
     fn zero_flags_yields_empty_batch() {
         assert_eq!(decode_mouse_buttons(0).len, 0);
+        assert_eq!(decode_wheel_delta(0, 120), 0);
+        assert_eq!(decode_wheel_delta(RI_MOUSE_WHEEL, 120), 120);
+        assert_eq!(decode_wheel_delta(RI_MOUSE_WHEEL, (-120i16) as u16), -120);
     }
 }

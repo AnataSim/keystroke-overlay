@@ -7,6 +7,8 @@ use std::path::PathBuf;
 pub struct AppPaths {
     pub dir: PathBuf,
     pub config: PathBuf,
+    pub configs_dir: PathBuf,
+    pub profiles: PathBuf,
     pub key: PathBuf,
     pub images: PathBuf,
     pub log: PathBuf,
@@ -26,6 +28,8 @@ impl AppPaths {
         let dir = base.join("KeystrokeOverlay");
         AppPaths {
             config: dir.join("config.json"),
+            configs_dir: dir.join("configs"),
+            profiles: dir.join("profiles.json"),
             key: dir.join("key.dpapi"),
             images: dir.join("images"),
             log: dir.join("overlay.log"),
@@ -33,8 +37,18 @@ impl AppPaths {
         }
     }
 
+    /// Slot 1 stays at `config.json` (backwards-compatible); slots >= 2 live in `configs/config_N.json`.
+    pub fn config_for_slot(&self, slot: u32) -> PathBuf {
+        if slot <= 1 {
+            self.config.clone()
+        } else {
+            self.configs_dir.join(format!("config_{slot}.json"))
+        }
+    }
+
     pub fn ensure(&self) -> io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
+        std::fs::create_dir_all(&self.configs_dir)?;
         std::fs::create_dir_all(&self.images)
     }
 }

@@ -318,3 +318,57 @@ fn sim_elevation_path_hardening() {
     assert!(security::verify_exe_safe_for_elevation(Path::new(r"\\192.168.1.5\share\x.exe")).is_err());
     assert!(security::verify_exe_safe_for_elevation(Path::new(r"C:\nonexistent\app.exe")).is_err());
 }
+
+#[test]
+fn sim_multi_config_profiles_isolation_and_encryption() {
+    let dir = TempDir::new("profiles");
+    let suite = CryptoSuite::from_master_key(&[0x6B; 32]).unwrap();
+    let idx_path = dir.file("profiles.json");
+    let cfg1_path = dir.file("config.json");
+    let cfg2_path = dir.0.join("configs").join("config_2.json");
+
+    let mut idx = config::ProfileIndex::default();
+    assert_eq!(idx.active, 1);
+    assert_eq!(idx.create_next(), Some(2));
+    assert_eq!(idx.active, 2);
+    assert_eq!(idx.slots, vec![1, 2]);
+    // Config 1 cannot be deleted.
+    assert!(!idx.remove_slot(1));
+
+    let mut cfg1 = Config::default();
+    cfg1.add_key(KeyId(0x0B), "0", 56.0, 56.0).unwrap();
+    cfg1.add_key(KeyId(0x0A), "9", 56.0, 56.0).unwrap();
+    cfg1.add_key(KeyId(0x09), "8", 56.0, 56.0).unwrap();
+    cfg1.set_wheel_slot(0, Some(1));
+    cfg1.set_wheel_slot(1, Some(2));
+    cfg1.set_wheel_slot(2, Some(3));
+    cfg1.set_wheel_sensitivity(0.5);
+    config::save_secured(&cfg1_path, &cfg1, Some(&suite)).unwrap();
+
+    // Config 2 default is ONLY WASD.
+    let cfg2 = Config::default();
+    assert!(cfg2.keys.is_empty() && !cfg2.mouse_pad.enabled && !cfg2.has_wheel_connect());
+    config::save_secured(&cfg2_path, &cfg2, Some(&suite)).unwrap();
+    config::save_profile_index(&idx_path, &idx, Some(&suite)).unwrap();
+
+    // Reload encrypted profiles index & both configs.
+    let loaded_idx = config::load_profile_index(&idx_path, Some(&suite));
+    assert_eq!(loaded_idx, idx);
+    let loaded1 = config::load_secured(&cfg1_path, Some(&suite)).config;
+    let loaded2 = config::load_secured(&cfg2_path, Some(&suite)).config;
+    assert_eq!(loaded1.wheel_slots_sorted(), vec![1, 2, 3]);
+    assert_eq!(loaded1.wheel.sensitivity, 0.5);
+    assert!(loaded2.keys.is_empty());
+
+    // Reassigning Connect 1 to another key automatically frees it from the previous key.
+    let mut cfg1_mod = loaded1;
+    cfg1_mod.set_wheel_slot(2, Some(1));
+    assert_eq!(cfg1_mod.keys[0].wheel_slot, None);
+    assert_eq!(cfg1_mod.keys[2].wheel_slot, Some(1));
+
+    // Delete Config 2 cleanly.
+    assert!(idx.remove_slot(2));
+    assert_eq!(idx.active, 1);
+    config::delete_config_files(&cfg2_path);
+    assert!(!cfg2_path.exists());
+}

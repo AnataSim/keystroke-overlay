@@ -22,6 +22,7 @@ mod render;
 mod security;
 mod text;
 mod tray;
+mod wheel;
 
 #[cfg(test)]
 mod security_sim;

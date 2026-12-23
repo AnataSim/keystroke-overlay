@@ -38,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
-use crate::config::{self, Config, ItemRef, LoadSource};
+use crate::config::{self, Config, ItemRef, LoadSource, ProfileIndex};
 use crate::dialogs::{self, MsgKind};
 use crate::elevation;
 use crate::gdi::LayeredSurface;
@@ -56,6 +56,7 @@ use crate::render::{self, Banner, Scene};
 use crate::security::CryptoSuite;
 use crate::text::TextRenderer;
 use crate::tray::Tray;
+use crate::wheel::{self, WheelConnectState};
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_APP_DESKTOP_SWITCH: u32 = WM_APP + 2;
@@ -113,6 +114,33 @@ const CMD_MP_SIZE_PRESET_BASE: u32 = 1230;
 const CMD_WIDTH_PRESET_BASE: u32 = 1240;
 const CMD_OPACITY_BASE: u32 = 1250;
 const CMD_MP_SENS_BASE: u32 = 1260;
+
+// Multi-Config Profiles (slot 1..=99 dipetakan langsung ke 1300 + slot).
+const CMD_PROFILE_SELECT_BASE: u32 = 1300;
+const CMD_PROFILE_NEW: u32 = 1400;
+const CMD_PROFILE_DUPLICATE: u32 = 1401;
+const CMD_PROFILE_DELETE: u32 = 1402;
+
+// Visual Scroll Wheel Connect (VSWC).
+const CMD_WHEEL_CONNECT_BASE: u32 = 1410; // + slot (1..=9)
+const CMD_WHEEL_UNSET_TARGET: u32 = 1425;
+const CMD_WHEEL_CLEAR_ALL: u32 = 1426;
+const CMD_WHEEL_RESET_POS: u32 = 1427;
+const CMD_WHEEL_INVERT: u32 = 1428;
+const CMD_WHEEL_SENS_BASE: u32 = 1430;
+
+const WHEEL_SENS_PRESETS: [(f32, &str); 10] = [
+    (0.2, "0.2x (5 notch/langkah)"),
+    (0.25, "0.25x (4 notch/langkah)"),
+    (0.33, "0.33x (3 notch/langkah)"),
+    (0.5, "0.5x (2 notch/langkah)"),
+    (0.75, "0.75x"),
+    (1.0, "1.0x (1 notch = 1 langkah)"),
+    (1.5, "1.5x"),
+    (2.0, "2.0x (2 langkah/notch)"),
+    (3.0, "3.0x"),
+    (4.0, "4.0x"),
+];
 
 const SIZE_PRESETS: [f32; 5] = [40.0, 56.0, 72.0, 96.0, 128.0];
 const MP_SIZE_PRESETS: [f32; 5] = [80.0, 112.0, 144.0, 180.0, 220.0];
@@ -221,6 +249,7 @@ struct AppState {
     hwnd: HWND,
     paths: AppPaths,
     crypto: Option<CryptoSuite>,
+    profiles: ProfileIndex,
     cfg: Config,
     scale: f32,
     enabled: bool,
@@ -231,6 +260,7 @@ struct AppState {
     capture: Option<CaptureState>,
     prev_foreground: Option<HWND>,
     keys: KeyTracker,
+    wheel: WheelConnectState,
     mouse_pad: MousePadState,
     stuck_timer_active: bool,
     trail_timer_active: bool,
@@ -308,15 +338,19 @@ fn reinforce_topmost(hwnd: HWND) {
 
 impl AppState {
     fn new(hwnd: HWND, paths: AppPaths, crypto: Option<CryptoSuite>) -> Result<Self, String> {
-        let outcome = config::load_secured(&paths.config, crypto.as_ref());
+        let profiles = config::load_profile_index(&paths.profiles, crypto.as_ref());
+        let cfg_path = paths.config_for_slot(profiles.active);
+        let outcome = config::load_secured(&cfg_path, crypto.as_ref());
         let mut startup_notices = Vec::new();
         if let Some(problem) = outcome.problem {
             let msg = match outcome.source {
                 LoadSource::Backup => format!(
-                    "File config.json rusak/dimodifikasi ({problem}). Pengaturan dipulihkan dari backup."
+                    "File Config {} rusak/dimodifikasi ({problem}). Pengaturan dipulihkan dari backup.",
+                    profiles.active
                 ),
                 LoadSource::Default => format!(
-                    "File config.json rusak/dimodifikasi ({problem}) dan backup tidak tersedia. Memakai pengaturan bawaan."
+                    "File Config {} rusak/dimodifikasi ({problem}) dan backup tidak tersedia. Memakai pengaturan bawaan.",
+                    profiles.active
                 ),
                 LoadSource::Primary => String::new(),
             };
@@ -332,6 +366,8 @@ impl AppState {
         for (name, sha256) in cfg.all_image_entries() {
             images.ensure(&name, sha256.as_deref());
         }
+        let mut wheel_state = WheelConnectState::new();
+        wheel_state.ensure_valid(&cfg.wheel_slots_sorted());
 
         rawinput::register_keyboard(hwnd)?;
 
@@ -377,6 +413,7 @@ impl AppState {
             hwnd,
             paths,
             crypto,
+            profiles,
             cfg,
             scale,
             enabled: true,
@@ -387,6 +424,7 @@ impl AppState {
             capture: None,
             prev_foreground: None,
             keys: KeyTracker::new(),
+            wheel: wheel_state,
             mouse_pad: MousePadState::new(),
             stuck_timer_active: false,
             trail_timer_active: false,
@@ -533,10 +571,21 @@ impl AppState {
         }
     }
 
-    /// Mendaftarkan Raw Input mouse hanya ketika overlay aktif DAN ada tombol mouse atau Mouse Sensor.
+    fn active_config_path(&self) -> PathBuf {
+        self.paths.config_for_slot(self.profiles.active)
+    }
+
+    fn save_active_config(&self) -> std::io::Result<()> {
+        config::save_secured(&self.active_config_path(), &self.cfg, self.crypto.as_ref())?;
+        config::save_profile_index(&self.paths.profiles, &self.profiles, self.crypto.as_ref())
+    }
+
+    /// Mendaftarkan Raw Input mouse hanya ketika overlay aktif DAN ada tombol mouse, Mouse Sensor, atau VSWC.
     fn sync_mouse_raw_input(&mut self) {
         let want = self.enabled
-            && (self.cfg.mouse_pad.enabled || self.cfg.keys.iter().any(|k| k.code.is_mouse()));
+            && (self.cfg.mouse_pad.enabled
+                || self.cfg.has_wheel_connect()
+                || self.cfg.keys.iter().any(|k| k.code.is_mouse()));
         if want == self.mouse_raw_registered {
             return;
         }
@@ -573,12 +622,17 @@ impl AppState {
         {
             Some((info.clone(), false))
         } else if self.edit {
+            let slot = self.profiles.active;
             let hint = if self.hotkeys.edit_registered() {
-                "Mode Edit — Drag (Alt=bebas snap) | Tarik sudut=ukuran | Klik kanan=menu | Shift+\\ selesai"
+                format!(
+                    "[Config {slot}] Mode Edit — Drag (Alt=bebas snap) | Tarik sudut=ukuran | Klik kanan=menu | Shift+\\ selesai"
+                )
             } else {
-                "Mode Edit — Drag (Alt=bebas snap) | Tarik sudut=ukuran | Klik kanan=menu"
+                format!(
+                    "[Config {slot}] Mode Edit — Drag (Alt=bebas snap) | Tarik sudut=ukuran | Klik kanan=menu"
+                )
             };
-            Some((hint.to_string(), false))
+            Some((hint, false))
         } else {
             None
         };
@@ -586,6 +640,10 @@ impl AppState {
         let banner = banner_buf
             .as_ref()
             .map(|(t, a)| Banner { text: t, alert: *a });
+        let active_wheel_key = self
+            .wheel
+            .active_slot()
+            .and_then(|s| self.cfg.key_for_wheel_slot(s));
         let scene = Scene {
             cfg: &self.cfg,
             scale: self.scale,
@@ -594,6 +652,7 @@ impl AppState {
             guides: &self.guides,
             banner,
             keys: &self.keys,
+            active_wheel_key,
             mouse_pad: &self.mouse_pad,
             now_ms: now_ms(),
         };
@@ -685,7 +744,7 @@ impl AppState {
         self.guides.clear();
         self.capture = None;
 
-        let save_err = config::save_secured(&self.paths.config, &self.cfg, self.crypto.as_ref()).err();
+        let save_err = self.save_active_config().err();
         if let Some(ref e) = save_err {
             log_error!("gagal menyimpan config: {e}");
         }
@@ -866,13 +925,18 @@ impl AppState {
                 if !self.cfg.contains_key(ev.key) {
                     return;
                 }
+                let mut wheel_changed = false;
                 let changed = if ev.down {
+                    if let Some(slot) = self.cfg.wheel_slot_for_key(ev.key) {
+                        let slots = self.cfg.wheel_slots_sorted();
+                        wheel_changed = self.wheel.sync_to_slot(slot, &slots);
+                    }
                     let vks = keys::poll_vks(ev.key, ev.vkey);
                     self.keys.press(ev.key, vks, now_ms())
                 } else {
                     self.keys.release(ev.key)
                 };
-                if changed {
+                if changed || wheel_changed {
                     self.sync_stuck_timer();
                     self.render();
                 }
@@ -881,15 +945,21 @@ impl AppState {
                 buttons,
                 dx,
                 dy,
+                wheel,
                 absolute,
             } => {
                 // 1. Klik tombol mouse (LMB/RMB/MMB/MB4/MB5): respon instan bila tombol ada di overlay.
                 let mut key_changed = false;
+                let mut wheel_changed = false;
                 for ev in buttons.as_slice().iter().flatten() {
                     if !self.cfg.contains_key(ev.key) {
                         continue;
                     }
                     let c = if ev.down {
+                        if let Some(slot) = self.cfg.wheel_slot_for_key(ev.key) {
+                            let slots = self.cfg.wheel_slots_sorted();
+                            wheel_changed |= self.wheel.sync_to_slot(slot, &slots);
+                        }
                         let vks = keys::poll_vks(ev.key, ev.vkey);
                         self.keys.press(ev.key, vks, now_ms())
                     } else {
@@ -897,12 +967,24 @@ impl AppState {
                     };
                     key_changed |= c;
                 }
-                if key_changed {
+
+                // 2. Visual Scroll Wheel Connect (VSWC).
+                if wheel != 0 && self.cfg.has_wheel_connect() {
+                    let slots = self.cfg.wheel_slots_sorted();
+                    wheel_changed |= self.wheel.apply_scroll(
+                        wheel,
+                        &slots,
+                        self.cfg.wheel.sensitivity,
+                        self.cfg.wheel.invert,
+                    );
+                }
+
+                if key_changed || wheel_changed {
                     self.sync_stuck_timer();
                     self.render();
                 }
 
-                // 2. Gerakan sensor mouse 1:1: hanya akumulasi delta O(1) di sini,
+                // 3. Gerakan sensor mouse 1:1: hanya akumulasi delta O(1) di sini,
                 // render digabung pada timer 60 Hz agar mouse 1000-8000 Hz tetap super ringan.
                 if self.cfg.mouse_pad.enabled
                     && (dx != 0 || dy != 0)
@@ -1146,6 +1228,70 @@ impl AppState {
         })
     }
 
+    fn build_profiles_submenu(&self) -> MenuEntry {
+        let mut items = Vec::new();
+        for &slot in &self.profiles.slots {
+            let label = if slot == 1 {
+                "Config 1 (Utama)".to_string()
+            } else {
+                format!("Config {slot}")
+            };
+            items.push(MenuEntry::item_ex(
+                CMD_PROFILE_SELECT_BASE + slot,
+                &label,
+                true,
+                slot == self.profiles.active,
+            ));
+        }
+        items.push(MenuEntry::Separator);
+        let can_add = self.profiles.slots.len() < config::MAX_PROFILES;
+        items.push(MenuEntry::item_ex(
+            CMD_PROFILE_NEW,
+            "Buat Config baru (Default WASD)",
+            can_add,
+            false,
+        ));
+        items.push(MenuEntry::item_ex(
+            CMD_PROFILE_DUPLICATE,
+            "Duplikat Config aktif ke baru",
+            can_add,
+            false,
+        ));
+        let can_delete = self.profiles.active > 1 && self.profiles.slots.len() > 1;
+        items.push(MenuEntry::item_ex(
+            CMD_PROFILE_DELETE,
+            &format!("Hapus Config {}", self.profiles.active),
+            can_delete,
+            false,
+        ));
+        MenuEntry::Submenu {
+            text: format!("Config (Aktif: Config {})", self.profiles.active),
+            enabled: true,
+            items,
+        }
+    }
+
+    fn build_wheel_sens_submenu(&self) -> MenuEntry {
+        let cur = self.cfg.wheel.sensitivity;
+        let items = WHEEL_SENS_PRESETS
+            .iter()
+            .enumerate()
+            .map(|(i, &(val, label))| {
+                MenuEntry::item_ex(
+                    CMD_WHEEL_SENS_BASE + i as u32,
+                    label,
+                    true,
+                    (cur - val).abs() < 0.04,
+                )
+            })
+            .collect();
+        MenuEntry::Submenu {
+            text: format!("Sens Scroll ({:.2}x)", cur),
+            enabled: true,
+            items,
+        }
+    }
+
     fn build_edit_menu(&self, target: ItemRef, hit_key: Option<KeyId>) -> Vec<MenuEntry> {
         let mut entries = Vec::new();
         entries.push(MenuEntry::item(CMD_ADD_KEY, "Tambah tombol keyboard..."));
@@ -1223,6 +1369,76 @@ impl AppState {
             }
         }
         entries.push(MenuEntry::Separator);
+
+        // Visual Scroll Wheel Connect (VSWC).
+        if let ItemRef::Custom(idx) = target {
+            let cur_slot = self.cfg.keys.get(idx).and_then(|k| k.wheel_slot);
+            let mut witems = Vec::new();
+            for slot in wheel::MIN_WHEEL_SLOT..=wheel::MAX_WHEEL_SLOT {
+                let text = match self.cfg.wheel_slot_owner(slot) {
+                    Some((owner_idx, _)) if owner_idx == idx => {
+                        format!("Connect {slot} (Tombol ini)")
+                    }
+                    Some((_, lbl)) if !lbl.is_empty() => format!("Connect {slot} ({lbl})"),
+                    _ => format!("Connect {slot}"),
+                };
+                witems.push(MenuEntry::item_ex(
+                    CMD_WHEEL_CONNECT_BASE + u32::from(slot),
+                    &text,
+                    true,
+                    cur_slot == Some(slot),
+                ));
+            }
+            if cur_slot.is_some() {
+                witems.push(MenuEntry::Separator);
+                witems.push(MenuEntry::item(
+                    CMD_WHEEL_UNSET_TARGET,
+                    "Lepas dari Visual Wheel",
+                ));
+            }
+            witems.push(MenuEntry::Separator);
+            witems.push(self.build_wheel_sens_submenu());
+            witems.push(MenuEntry::item_ex(
+                CMD_WHEEL_INVERT,
+                "Balik arah scroll",
+                true,
+                self.cfg.wheel.invert,
+            ));
+            if self.cfg.has_wheel_connect() {
+                witems.push(MenuEntry::item(CMD_WHEEL_RESET_POS, "Reset ke Connect 1"));
+                witems.push(MenuEntry::item(
+                    CMD_WHEEL_CLEAR_ALL,
+                    "Hapus semua Visual Wheel",
+                ));
+            }
+            let title = match cur_slot {
+                Some(s) => format!("Set Visual Wheel (Connect {s})"),
+                None => "Set Visual Wheel".to_string(),
+            };
+            entries.push(MenuEntry::Submenu {
+                text: title,
+                enabled: true,
+                items: witems,
+            });
+            entries.push(MenuEntry::Separator);
+        } else if self.cfg.has_wheel_connect() {
+            entries.push(MenuEntry::Submenu {
+                text: "Visual Scroll Wheel".to_string(),
+                enabled: true,
+                items: vec![
+                    self.build_wheel_sens_submenu(),
+                    MenuEntry::item_ex(
+                        CMD_WHEEL_INVERT,
+                        "Balik arah scroll",
+                        true,
+                        self.cfg.wheel.invert,
+                    ),
+                    MenuEntry::item(CMD_WHEEL_RESET_POS, "Reset ke Connect 1"),
+                    MenuEntry::item(CMD_WHEEL_CLEAR_ALL, "Hapus semua Visual Wheel"),
+                ],
+            });
+            entries.push(MenuEntry::Separator);
+        }
 
         // Gambar normal & ditekan (atau Sensitivitas jika target adalah Mouse Sensor).
         match target {
@@ -1447,6 +1663,7 @@ impl AppState {
         });
 
         entries.push(MenuEntry::item(CMD_RESET_POS, "Reset posisi"));
+        entries.push(self.build_profiles_submenu());
         entries.push(MenuEntry::Separator);
         entries.push(MenuEntry::item(CMD_TOGGLE_EDIT, "Selesai edit (Shift+\\)"));
         entries.push(MenuEntry::item(
@@ -1483,6 +1700,7 @@ impl AppState {
                 "Mode edit (Shift+\\)"
             },
         ));
+        entries.push(self.build_profiles_submenu());
         entries.push(MenuEntry::item(CMD_RESET_POS, "Reset posisi"));
         if !self.elevated {
             entries.push(MenuEntry::item(
@@ -1510,12 +1728,115 @@ impl AppState {
         }
     }
 
+    fn any_other_profile_uses_image(&self, name: &str) -> bool {
+        for &slot in &self.profiles.slots {
+            if slot == self.profiles.active {
+                continue;
+            }
+            let out =
+                config::load_secured(&self.paths.config_for_slot(slot), self.crypto.as_ref());
+            if out.config.image_in_use(name) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn cleanup_unused_image(&mut self, old: Option<String>) {
         if let Some(name) = old {
-            if !self.cfg.image_in_use(&name) {
+            if !self.cfg.image_in_use(&name) && !self.any_other_profile_uses_image(&name) {
                 self.images.forget_and_delete(&name);
             }
         }
+    }
+
+    fn reload_active_profile_state(&mut self) {
+        self.finish_drag();
+        self.capture = None;
+        self.keys.clear();
+        self.mouse_pad.clear();
+        self.sync_stuck_timer();
+        self.set_trail_timer(false);
+
+        for (name, sha256) in self.cfg.all_image_entries() {
+            self.images.ensure(&name, sha256.as_deref());
+        }
+        self.wheel.reset(&self.cfg.wheel_slots_sorted());
+        self.selected = if self.edit { Some(ItemRef::Wasd) } else { None };
+        self.ensure_positions_visible();
+        self.sync_mouse_raw_input();
+        self.render();
+        if !self.edit {
+            self.text.release_font();
+        }
+    }
+
+    fn switch_profile(&mut self, target_slot: u32) -> Option<ModalAction> {
+        if target_slot == self.profiles.active || !self.profiles.slots.contains(&target_slot) {
+            return None;
+        }
+        if let Err(e) = self.save_active_config() {
+            log_warn!("gagal menyimpan Config {} sebelum berpindah: {e}", self.profiles.active);
+        }
+        let path = self.paths.config_for_slot(target_slot);
+        let outcome = config::load_secured(&path, self.crypto.as_ref());
+        self.profiles.active = target_slot;
+        self.cfg = outcome.config;
+        if let Err(e) =
+            config::save_profile_index(&self.paths.profiles, &self.profiles, self.crypto.as_ref())
+        {
+            log_warn!("gagal menyimpan profiles.json: {e}");
+        }
+        self.reload_active_profile_state();
+        outcome.problem.map(|p| ModalAction::ShowMessage {
+            text: format!("Config {target_slot} rusak/dimodifikasi ({p}); dipulihkan ke backup/default."),
+            kind: MsgKind::Warning,
+        })
+    }
+
+    fn create_profile(&mut self, duplicate_current: bool) -> Option<ModalAction> {
+        if let Err(e) = self.save_active_config() {
+            log_warn!("gagal menyimpan Config {} sebelum membuat baru: {e}", self.profiles.active);
+        }
+        let Some(new_slot) = self.profiles.create_next() else {
+            return Some(ModalAction::ShowMessage {
+                text: format!("Jumlah config sudah mencapai batas maksimal ({}).", config::MAX_PROFILES),
+                kind: MsgKind::Warning,
+            });
+        };
+        // Config baru default-nya HANYA WASD saja (kecuali user memilih Duplikat).
+        self.cfg = if duplicate_current {
+            self.cfg.clone()
+        } else {
+            Config::default()
+        };
+        self.reload_active_profile_state();
+        if let Err(e) = self.save_active_config() {
+            log_error!("gagal menyimpan Config {new_slot}: {e}");
+            return Some(ModalAction::ShowMessage {
+                text: format!("Config {new_slot} dibuat, tetapi gagal disimpan ke disk: {e}"),
+                kind: MsgKind::Error,
+            });
+        }
+        None
+    }
+
+    fn delete_active_profile(&mut self) -> Option<ModalAction> {
+        let old_slot = self.profiles.active;
+        if !self.profiles.remove_slot(old_slot) {
+            return None;
+        }
+        config::delete_config_files(&self.paths.config_for_slot(old_slot));
+        let next_slot = self.profiles.active;
+        let outcome = config::load_secured(&self.paths.config_for_slot(next_slot), self.crypto.as_ref());
+        self.cfg = outcome.config;
+        if let Err(e) =
+            config::save_profile_index(&self.paths.profiles, &self.profiles, self.crypto.as_ref())
+        {
+            log_warn!("gagal menyimpan profiles.json setelah hapus: {e}");
+        }
+        self.reload_active_profile_state();
+        None
     }
 
     fn toggle_mousepad(&mut self) {
@@ -1584,6 +1905,7 @@ impl AppState {
                             self.cleanup_unused_image(removed.visual.image_normal);
                             self.cleanup_unused_image(removed.visual.image_pressed);
                             self.selected = Some(ItemRef::Wasd);
+                            self.wheel.ensure_valid(&self.cfg.wheel_slots_sorted());
                             self.sync_mouse_raw_input();
                             self.render();
                         }
@@ -1781,12 +2103,62 @@ impl AppState {
                 self.cfg.set_mousepad_sensitivity(sens);
                 None
             }
+            c if (CMD_PROFILE_SELECT_BASE + 1..=CMD_PROFILE_SELECT_BASE + 99).contains(&c) => {
+                let slot = c - CMD_PROFILE_SELECT_BASE;
+                self.switch_profile(slot)
+            }
+            CMD_PROFILE_NEW => self.create_profile(false),
+            CMD_PROFILE_DUPLICATE => self.create_profile(true),
+            CMD_PROFILE_DELETE => self.delete_active_profile(),
+            c if (CMD_WHEEL_CONNECT_BASE + u32::from(wheel::MIN_WHEEL_SLOT)
+                ..=CMD_WHEEL_CONNECT_BASE + u32::from(wheel::MAX_WHEEL_SLOT))
+                .contains(&c) =>
+            {
+                if let ItemRef::Custom(idx) = target_item {
+                    let slot = (c - CMD_WHEEL_CONNECT_BASE) as u8;
+                    self.cfg.set_wheel_slot(idx, Some(slot));
+                    self.wheel.ensure_valid(&self.cfg.wheel_slots_sorted());
+                    self.sync_mouse_raw_input();
+                    self.render();
+                }
+                None
+            }
+            CMD_WHEEL_UNSET_TARGET => {
+                if let ItemRef::Custom(idx) = target_item {
+                    self.cfg.set_wheel_slot(idx, None);
+                    self.wheel.ensure_valid(&self.cfg.wheel_slots_sorted());
+                    self.sync_mouse_raw_input();
+                    self.render();
+                }
+                None
+            }
+            CMD_WHEEL_CLEAR_ALL => {
+                self.cfg.clear_all_wheel_slots();
+                self.wheel.ensure_valid(&[]);
+                self.sync_mouse_raw_input();
+                self.render();
+                None
+            }
+            CMD_WHEEL_RESET_POS => {
+                self.wheel.reset(&self.cfg.wheel_slots_sorted());
+                self.render();
+                None
+            }
+            CMD_WHEEL_INVERT => {
+                self.cfg.wheel.invert = !self.cfg.wheel.invert;
+                None
+            }
+            c if (CMD_WHEEL_SENS_BASE..CMD_WHEEL_SENS_BASE + WHEEL_SENS_PRESETS.len() as u32)
+                .contains(&c) =>
+            {
+                let (sens, _) = WHEEL_SENS_PRESETS[(c - CMD_WHEEL_SENS_BASE) as usize];
+                self.cfg.set_wheel_sensitivity(sens);
+                None
+            }
             CMD_RESET_POS => {
                 self.reset_all_positions();
                 if !self.edit {
-                    if let Err(e) =
-                        config::save_secured(&self.paths.config, &self.cfg, self.crypto.as_ref())
-                    {
+                    if let Err(e) = self.save_active_config() {
                         log_error!("gagal menyimpan config setelah reset posisi: {e}");
                     }
                 }
@@ -1839,7 +2211,7 @@ impl AppState {
     }
 
     fn request_elevate(&mut self) -> Option<ModalAction> {
-        if let Err(e) = config::save_secured(&self.paths.config, &self.cfg, self.crypto.as_ref()) {
+        if let Err(e) = self.save_active_config() {
             log_warn!("gagal menyimpan config sebelum restart admin: {e}");
         }
         match elevation::restart_elevated(self.crypto.as_ref()) {
@@ -1862,7 +2234,7 @@ impl AppState {
     }
 
     fn save_and_quit(&mut self) {
-        if let Err(e) = config::save_secured(&self.paths.config, &self.cfg, self.crypto.as_ref()) {
+        if let Err(e) = self.save_active_config() {
             log_error!("gagal menyimpan config saat keluar: {e}");
         }
         // SAFETY: menghancurkan jendela milik sendiri -> WM_DESTROY -> PostQuitMessage(0).

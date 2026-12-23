@@ -38,6 +38,7 @@ type HmacSha256 = Hmac<Sha256>;
 pub const ENVELOPE_FORMAT: &str = "KO-ENC-V1";
 pub const ENVELOPE_ALG: &str = "AES-256-GCM+HMAC-SHA256";
 pub const CONFIG_AAD: &[u8] = b"KO-ENC-V1:config.json";
+pub const PROFILES_AAD: &[u8] = b"KO-ENC-V1:profiles.json";
 const DPAPI_ENTROPY: &[u8] = b"KeystrokeOverlay.MasterKey.v1";
 
 const MASTER_KEY_LEN: usize = 32;

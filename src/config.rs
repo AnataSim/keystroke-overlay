@@ -13,7 +13,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::keys::KeyId;
-use crate::security::{self, CryptoSuite, EncryptedEnvelope, CONFIG_AAD};
+use crate::security::{self, CryptoSuite, EncryptedEnvelope, CONFIG_AAD, PROFILES_AAD};
+use crate::wheel::{
+    DEFAULT_SCROLL_SENS, MAX_SCROLL_SENS, MAX_WHEEL_SLOT, MIN_SCROLL_SENS, MIN_WHEEL_SLOT,
+};
 
 pub const CONFIG_VERSION: u32 = 1;
 pub const MIN_KEY_SIZE: f32 = 16.0;
@@ -34,6 +37,7 @@ pub const DEFAULT_MOUSEPAD_SIZE: f32 = 120.0;
 pub const MIN_MOUSEPAD_SENS: f32 = 0.05;
 pub const MAX_MOUSEPAD_SENS: f32 = 4.0;
 pub const DEFAULT_MOUSEPAD_SENS: f32 = 1.0;
+pub const MAX_PROFILES: usize = 12;
 
 const POS_LIMIT: i32 = 100_000;
 
@@ -131,6 +135,9 @@ pub struct CustomKey {
     pub width: f32,
     pub height: f32,
     pub opacity: f32,
+    /// Visual Scroll Wheel Connect slot (1..=9), or `None` if not connected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wheel_slot: Option<u8>,
     #[serde(flatten)]
     pub visual: KeyVisual,
 }
@@ -143,7 +150,27 @@ impl Default for CustomKey {
             width: DEFAULT_KEY_SIZE,
             height: DEFAULT_KEY_SIZE,
             opacity: DEFAULT_OPACITY,
+            wheel_slot: None,
             visual: KeyVisual::default(),
+        }
+    }
+}
+
+/// Pengaturan Visual Scroll Wheel Connect (VSWC).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WheelConfig {
+    /// Sensitivitas scroll (0.1..=5.0). 1.0 = 1 notch per langkah Connect.
+    pub sensitivity: f32,
+    /// Jika `true`, membalik arah maju/mundur scroll wheel.
+    pub invert: bool,
+}
+
+impl Default for WheelConfig {
+    fn default() -> Self {
+        Self {
+            sensitivity: DEFAULT_SCROLL_SENS,
+            invert: false,
         }
     }
 }
@@ -180,6 +207,7 @@ pub struct Config {
     pub wasd: WasdGroup,
     pub keys: Vec<CustomKey>,
     pub mouse_pad: MousePadConfig,
+    pub wheel: WheelConfig,
 }
 
 impl Default for Config {
@@ -189,6 +217,7 @@ impl Default for Config {
             wasd: WasdGroup::default(),
             keys: Vec::new(),
             mouse_pad: MousePadConfig::default(),
+            wheel: WheelConfig::default(),
         }
     }
 }
@@ -290,11 +319,17 @@ impl Config {
         self.keys
             .retain(|k| k.code.is_valid() && !k.code.is_wasd() && seen.insert(k.code));
         self.keys.truncate(MAX_CUSTOM_KEYS);
+        let mut seen_wheel = HashSet::new();
         for k in &mut self.keys {
             k.height = clamp_f(k.height, MIN_KEY_SIZE, MAX_KEY_SIZE, DEFAULT_KEY_SIZE);
             k.width = clamp_f(k.width, MIN_KEY_SIZE, MAX_KEY_WIDTH, k.height);
             k.opacity = clamp_f(k.opacity, MIN_OPACITY, 1.0, DEFAULT_OPACITY);
             k.pos = k.pos.map(sanitize_pos);
+            if let Some(s) = k.wheel_slot {
+                if !(MIN_WHEEL_SLOT..=MAX_WHEEL_SLOT).contains(&s) || !seen_wheel.insert(s) {
+                    k.wheel_slot = None;
+                }
+            }
             sanitize_visual(&mut k.visual);
         }
 
@@ -308,6 +343,13 @@ impl Config {
             DEFAULT_MOUSEPAD_SENS,
         );
         mp.pos = mp.pos.map(sanitize_pos);
+
+        self.wheel.sensitivity = clamp_f(
+            self.wheel.sensitivity,
+            MIN_SCROLL_SENS,
+            MAX_SCROLL_SENS,
+            DEFAULT_SCROLL_SENS,
+        );
     }
 
     pub fn contains_key(&self, key: KeyId) -> bool {
@@ -345,6 +387,7 @@ impl Config {
             width: clamp_f(width, MIN_KEY_SIZE, MAX_KEY_WIDTH, height),
             height,
             opacity: self.wasd.opacity,
+            wheel_slot: None,
             visual: KeyVisual::labeled(label),
         };
         sanitize_visual(&mut k.visual);
@@ -538,6 +581,69 @@ impl Config {
     pub fn set_mousepad_sensitivity(&mut self, sens: f32) {
         self.mouse_pad.sensitivity =
             clamp_f(sens, MIN_MOUSEPAD_SENS, MAX_MOUSEPAD_SENS, DEFAULT_MOUSEPAD_SENS);
+    }
+
+    // --- Visual Scroll Wheel Connect (VSWC) helpers ---
+
+    pub fn has_wheel_connect(&self) -> bool {
+        self.keys.iter().any(|k| k.wheel_slot.is_some())
+    }
+
+    pub fn wheel_slots_sorted(&self) -> Vec<u8> {
+        let mut slots: Vec<u8> = self.keys.iter().filter_map(|k| k.wheel_slot).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    }
+
+    pub fn key_for_wheel_slot(&self, slot: u8) -> Option<KeyId> {
+        self.keys
+            .iter()
+            .find(|k| k.wheel_slot == Some(slot))
+            .map(|k| k.code)
+    }
+
+    pub fn wheel_slot_for_key(&self, key: KeyId) -> Option<u8> {
+        self.keys
+            .iter()
+            .find(|k| k.code == key)
+            .and_then(|k| k.wheel_slot)
+    }
+
+    pub fn wheel_slot_owner(&self, slot: u8) -> Option<(usize, &str)> {
+        self.keys
+            .iter()
+            .enumerate()
+            .find(|(_, k)| k.wheel_slot == Some(slot))
+            .map(|(i, k)| (i, k.visual.label.as_str()))
+    }
+
+    /// Menetapkan slot Connect (1..=9) pada tombol tambahan `idx`.
+    /// Otomatis melepas slot tersebut dari tombol lain agar nomor Connect tetap unik.
+    pub fn set_wheel_slot(&mut self, idx: usize, slot: Option<u8>) {
+        if idx >= self.keys.len() {
+            return;
+        }
+        let valid_slot = slot.filter(|s| (MIN_WHEEL_SLOT..=MAX_WHEEL_SLOT).contains(s));
+        if let Some(s) = valid_slot {
+            for k in &mut self.keys {
+                if k.wheel_slot == Some(s) {
+                    k.wheel_slot = None;
+                }
+            }
+        }
+        self.keys[idx].wheel_slot = valid_slot;
+    }
+
+    pub fn clear_all_wheel_slots(&mut self) {
+        for k in &mut self.keys {
+            k.wheel_slot = None;
+        }
+    }
+
+    pub fn set_wheel_sensitivity(&mut self, sens: f32) {
+        self.wheel.sensitivity =
+            clamp_f(sens, MIN_SCROLL_SENS, MAX_SCROLL_SENS, DEFAULT_SCROLL_SENS);
     }
 
     pub fn item_height(&self, item: ItemRef) -> f32 {
@@ -771,6 +877,145 @@ pub fn save_secured(path: &Path, cfg: &Config, crypto: Option<&CryptoSuite>) -> 
 #[cfg(test)]
 pub fn save(path: &Path, cfg: &Config) -> io::Result<()> {
     save_secured(path, cfg, None)
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Config Profiles (Config 1, Config 2, ...) disimpan lokal di AppData
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProfileIndex {
+    pub active: u32,
+    pub slots: Vec<u32>,
+}
+
+impl Default for ProfileIndex {
+    fn default() -> Self {
+        Self {
+            active: 1,
+            slots: vec![1],
+        }
+    }
+}
+
+impl ProfileIndex {
+    pub fn sanitize(&mut self) {
+        self.slots.retain(|&s| (1..=99).contains(&s));
+        if !self.slots.contains(&1) {
+            self.slots.push(1);
+        }
+        self.slots.sort_unstable();
+        self.slots.dedup();
+        self.slots.truncate(MAX_PROFILES);
+        if !self.slots.contains(&self.active) {
+            self.active = self.slots[0];
+        }
+    }
+
+    /// Menambahkan nomor slot baru terkecil yang belum dipakai (mis. 2, 3, ...).
+    pub fn create_next(&mut self) -> Option<u32> {
+        if self.slots.len() >= MAX_PROFILES {
+            return None;
+        }
+        let next = (1u32..=99).find(|s| !self.slots.contains(s))?;
+        self.slots.push(next);
+        self.slots.sort_unstable();
+        self.active = next;
+        Some(next)
+    }
+
+    /// Menghapus slot (>= 2); Config 1 tidak bisa dihapus. Mengembalikan `true` jika dihapus.
+    pub fn remove_slot(&mut self, slot: u32) -> bool {
+        if slot <= 1 || self.slots.len() <= 1 {
+            return false;
+        }
+        let before = self.slots.len();
+        self.slots.retain(|&s| s != slot);
+        if self.slots.len() == before {
+            return false;
+        }
+        if self.active == slot {
+            self.active = self.slots[0];
+        }
+        true
+    }
+}
+
+pub fn load_profile_index(path: &Path, crypto: Option<&CryptoSuite>) -> ProfileIndex {
+    if security::is_reparse_point(path) {
+        return ProfileIndex::default();
+    }
+    let Ok(meta) = fs::metadata(path) else {
+        return ProfileIndex::default();
+    };
+    if meta.len() > 64 * 1024 {
+        return ProfileIndex::default();
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return ProfileIndex::default();
+    };
+    let parsed = if let Ok(env) = serde_json::from_slice::<EncryptedEnvelope>(&bytes) {
+        crypto
+            .and_then(|s| s.decrypt_payload(&env, PROFILES_AAD).ok())
+            .and_then(|plain| serde_json::from_slice::<ProfileIndex>(&plain).ok())
+    } else if !bytes.windows(10).any(|w| w == b"ciphertext") {
+        serde_json::from_slice::<ProfileIndex>(&bytes).ok()
+    } else {
+        None
+    };
+    let mut idx = parsed.unwrap_or_default();
+    idx.sanitize();
+    idx
+}
+
+pub fn save_profile_index(
+    path: &Path,
+    idx: &ProfileIndex,
+    crypto: Option<&CryptoSuite>,
+) -> io::Result<()> {
+    if security::is_reparse_point(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to write profiles index through reparse point",
+        ));
+    }
+    let plain = serde_json::to_vec_pretty(idx).map_err(io::Error::other)?;
+    let data = if let Some(suite) = crypto {
+        let env = suite
+            .encrypt_payload(&plain, PROFILES_AAD)
+            .map_err(io::Error::other)?;
+        serde_json::to_vec_pretty(&env).map_err(io::Error::other)?
+    } else {
+        plain
+    };
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    if let Err(e) = write_synced(&tmp, &data) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Menghapus file config (beserta .bak/.tmp/.corrupt) saat user menghapus Config N (>= 2).
+pub fn delete_config_files(path: &Path) {
+    for p in [
+        path.to_path_buf(),
+        backup_path(path),
+        tmp_path(path),
+        corrupt_path(path),
+    ] {
+        if !security::is_reparse_point(&p) {
+            let _ = fs::remove_file(&p);
+        }
+    }
 }
 
 #[cfg(test)]

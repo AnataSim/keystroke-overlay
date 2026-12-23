@@ -9,6 +9,7 @@ use tiny_skia::{
 
 use crate::config::{Config, ItemRef, KeyVisual};
 use crate::images::ImageCache;
+use crate::keys::KeyId;
 use crate::keystate::KeyTracker;
 use crate::layout::{self, px, RectI, SnapGuide};
 use crate::mousepad::{MousePadState, TRAIL_LIFE_MS};
@@ -30,6 +31,7 @@ pub struct Scene<'a> {
     pub guides: &'a [SnapGuide],
     pub banner: Option<Banner<'a>>,
     pub keys: &'a KeyTracker,
+    pub active_wheel_key: Option<KeyId>,
     pub mouse_pad: &'a MousePadState,
     pub now_ms: u64,
 }
@@ -131,11 +133,30 @@ pub fn draw_scene(
         };
         let opacity = scene.cfg.item_opacity(b.item);
         let pressed = scene.keys.is_pressed(b.key);
+        let wheel_active = scene.active_wheel_key == Some(b.key);
         let rect = b.rect.offset(-ox, -oy);
         if scene.edit && matches!(b.item, ItemRef::Custom(_)) {
             draw_item_frame(pm, rect, s, scene.selected == Some(b.item));
         }
-        draw_key(pm, text, images, visual, rect, pressed, opacity, s);
+        draw_key(
+            pm,
+            text,
+            images,
+            visual,
+            rect,
+            pressed || wheel_active,
+            pressed,
+            opacity,
+            s,
+        );
+        // Di mode edit, tampilkan lencana kecil "W1", "W2", ... pada tombol yang terhubung VSWC.
+        if scene.edit {
+            if let ItemRef::Custom(idx) = b.item {
+                if let Some(slot) = scene.cfg.keys.get(idx).and_then(|k| k.wheel_slot) {
+                    draw_wheel_badge(pm, text, rect, slot, s);
+                }
+            }
+        }
     }
 
     if let Some(mp) = mp_rect {
@@ -182,7 +203,8 @@ fn draw_key(
     images: &ImageCache,
     visual: &KeyVisual,
     rect: RectI,
-    pressed: bool,
+    lit: bool,
+    depressed: bool,
     opacity: f32,
     s: f32,
 ) {
@@ -190,17 +212,29 @@ fn draw_key(
     let normal_img = visual.image_normal.as_deref().and_then(|n| images.get(n));
     let pressed_img = visual.image_pressed.as_deref().and_then(|n| images.get(n));
     let depth = px(3.0, s) as f32;
+    let dy = if depressed { depth } else { 0.0 };
     let (x, y, w, h) = (rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32);
     let radius = w.min(h) * 0.18;
 
-    if pressed {
+    if lit {
         if let Some(img) = pressed_img {
             draw_image(pm, img, x, y, w, h, op);
             return;
         }
         if let Some(img) = normal_img {
-            draw_image(pm, img, x, y + depth, w, h, op);
-            fill_rrect(pm, x, y + depth, w, h, radius, [255, 255, 255, alpha(70, op)]);
+            draw_image(pm, img, x, y + dy, w, h, op);
+            fill_rrect(pm, x, y + dy, w, h, radius, [90, 210, 255, alpha(75, op)]);
+            stroke_rrect(
+                pm,
+                x + 0.75,
+                y + dy + 0.75,
+                w - 1.5,
+                h - 1.5,
+                radius,
+                [90, 220, 255, alpha(230, op)],
+                2.0 * s,
+                None,
+            );
             return;
         }
     } else if let Some(img) = normal_img {
@@ -209,11 +243,11 @@ fn draw_key(
     }
 
     fill_rrect(pm, x, y + depth, w, h, radius, [8, 10, 14, alpha(190, op)]);
-    let (face_y, fill, border, label_rgb) = if pressed {
+    let (face_y, fill, border, label_rgb) = if lit {
         (
-            y + depth,
+            y + dy,
             [90, 200, 255, alpha(240, op)],
-            [255, 255, 255, alpha(230, op)],
+            [255, 255, 255, alpha(235, op)],
             [12, 18, 28],
         )
     } else {
@@ -224,7 +258,7 @@ fn draw_key(
             [242, 244, 248],
         )
     };
-    if pressed {
+    if lit {
         stroke_rrect(
             pm,
             x - 1.0,
@@ -255,6 +289,18 @@ fn draw_key(
         let size = text.fit_size(label, w * 0.8, h * 0.42);
         text.draw_centered(pm, label, x + w / 2.0, face_y + h / 2.0, size, label_rgb, op);
     }
+}
+
+fn draw_wheel_badge(pm: &mut Pixmap, text: &mut TextRenderer, rect: RectI, slot: u8, s: f32) {
+    let badge = format!("W{slot}");
+    let bw = (22.0 * s).max(16.0);
+    let bh = (15.0 * s).max(12.0);
+    let x = rect.x as f32 + 2.0 * s;
+    let y = rect.y as f32 + 2.0 * s;
+    fill_rrect(pm, x, y, bw, bh, 4.0 * s, [16, 28, 42, 235]);
+    stroke_rrect(pm, x, y, bw, bh, 4.0 * s, [90, 220, 255, 240], 1.0 * s, None);
+    let fpx = text.fit_size(&badge, bw * 0.85, bh * 0.72);
+    text.draw_centered(pm, &badge, x + bw / 2.0, y + bh / 2.0, fpx, [140, 235, 255], 1.0);
 }
 
 /// Menggambar kotak 1:1 sensor mouse: latar, crosshair, lingkaran batas, cursor trail garis,
@@ -550,6 +596,7 @@ mod tests {
             guides: &[],
             banner: None,
             keys: &keys,
+            active_wheel_key: None,
             mouse_pad: &mp,
             now_ms: 0,
         };
@@ -566,6 +613,7 @@ mod tests {
             guides: &[],
             banner: None,
             keys: &keys,
+            active_wheel_key: None,
             mouse_pad: &mp,
             now_ms: 0,
         };
@@ -592,6 +640,7 @@ mod tests {
             guides: &[],
             banner: None,
             keys: &keys,
+            active_wheel_key: None,
             mouse_pad: &mp,
             now_ms: 100,
         };
@@ -608,6 +657,7 @@ mod tests {
             guides: &[],
             banner: None,
             keys: &keys,
+            active_wheel_key: None,
             mouse_pad: &mp,
             now_ms: 116,
         };
@@ -644,6 +694,7 @@ mod tests {
                 alert: true,
             }),
             keys: &keys,
+            active_wheel_key: None,
             mouse_pad: &mp,
             now_ms: 0,
         };
